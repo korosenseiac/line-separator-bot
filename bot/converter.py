@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - allows importing without python-telegr
     BadRequest = Exception  # type: ignore[assignment,misc]
 
 from bot.config import config
+from bot.mtproto import download_message_media_mtproto, is_mtproto_available
 
 logger = logging.getLogger(__name__)
 
@@ -372,7 +373,7 @@ def _build_remux_cmd(
     output_path: Path,
     *,
     copy_audio: bool,
-    is_hevc: bool,
+    video_codec: Optional[str] = None,
 ) -> List[str]:
     cmd = [
         ffmpeg_bin,
@@ -394,13 +395,18 @@ def _build_remux_cmd(
         "-c:v",
         "copy",
     ]
-    if is_hevc:
+    if video_codec == "hevc":
         cmd.extend(["-tag:v", "hvc1"])
+    elif video_codec == "mpeg4":
+        # Unpack DivX/XviD packed B-frames common in .avi files so MP4 muxing succeeds
+        cmd.extend(["-bsf:v", "mpeg4_unpack_bframes"])
     if copy_audio:
         cmd.extend(["-c:a", "copy"])
     else:
         cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
     cmd.extend([
+        "-avoid_negative_ts",
+        "make_zero",
         "-movflags",
         "+faststart",
         "-max_muxing_queue_size",
@@ -489,23 +495,23 @@ async def convert_to_mp4(
     async with _get_conversion_semaphore():
         started = time.monotonic()
         probe = await probe_video(input_path)
-        is_hevc = bool(probe and probe.video_codec == "hevc")
+        video_codec = probe.video_codec if probe else None
 
         attempts: List[Tuple[str, List[str]]] = []
         if probe and probe.video_codec in MP4_COPY_VIDEO_CODECS:
             if probe.audio_codec is None or probe.audio_codec in MP4_COPY_AUDIO_CODECS:
                 attempts.append((
                     "remux",
-                    _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=True, is_hevc=is_hevc),
+                    _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=True, video_codec=video_codec),
                 ))
                 attempts.append((
                     "remux_audio_aac",
-                    _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=False, is_hevc=is_hevc),
+                    _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=False, video_codec=video_codec),
                 ))
             else:
                 attempts.append((
                     "remux_audio_aac",
-                    _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=False, is_hevc=is_hevc),
+                    _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=False, video_codec=video_codec),
                 ))
             if do_reencode:
                 attempts.append((
@@ -525,11 +531,11 @@ async def convert_to_mp4(
         else:
             attempts.append((
                 "remux",
-                _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=True, is_hevc=False),
+                _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=True, video_codec=None),
             ))
             attempts.append((
                 "remux_audio_aac",
-                _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=False, is_hevc=False),
+                _build_remux_cmd(ffmpeg_bin, input_path, output_path, copy_audio=False, video_codec=None),
             ))
             if do_reencode:
                 attempts.append((
@@ -598,14 +604,40 @@ async def download_telegram_media(
     dest_dir: Path,
     original_name: Optional[str],
     file_size: Optional[int],
+    *,
+    chat_id: Optional[int] = None,
+    message_id: Optional[int] = None,
 ) -> Tuple[Path, bool]:
     """Fetch a Telegram media file for conversion.
 
     Returns ``(local_path, should_delete_input)``.
     In Local Bot API mode, ``tg_file.file_path`` is already a local file on disk,
     so we return it directly (zero copy, zero extra disk space, zero RAM) and set
-    ``should_delete_input=False``.
+    ``should_delete_input=False``. When running against the standard cloud Bot API
+    and a file exceeds 20 MB, automatically uses the built-in MTProto (Telethon)
+    client if ``TELEGRAM_API_ID`` & ``TELEGRAM_API_HASH`` are configured.
     """
+    ext = Path(original_name).suffix.lower() if original_name else ""
+    if not ext or len(ext) > 10:
+        ext = ".bin"
+
+    async def _download_via_mtproto(reason: str) -> Tuple[Path, bool]:
+        if is_mtproto_available() and chat_id is not None and message_id is not None:
+            estimated_bytes = int(file_size * 2.2) if file_size else 0
+            check_disk_space(dest_dir, estimated_bytes)
+            dest_path = dest_dir / f"source{ext}"
+            logger.info(
+                f"Downloading message {message_id} via built-in MTProto (2 GB mode) "
+                f"because {reason}"
+            )
+            downloaded = await download_message_media_mtproto(chat_id, message_id, dest_path)
+            return downloaded, True
+        raise FileTooLargeForApiError(
+            f"{reason}. Set TELEGRAM_API_ID & TELEGRAM_API_HASH in .env (built-in MTProto) "
+            "or enable a Local Telegram Bot API Server (BOT_API_LOCAL_MODE=true) "
+            "to convert videos up to 2 GB."
+        )
+
     is_standard_cloud_api = (not config.bot_api_local_mode) and (not config.bot_api_base_url)
     if (
         is_standard_cloud_api
@@ -613,19 +645,17 @@ async def download_telegram_media(
         and file_size > STANDARD_BOT_API_DOWNLOAD_LIMIT_BYTES
     ):
         size_mb = file_size / (1024 * 1024)
-        raise FileTooLargeForApiError(
-            f"Video is {size_mb:.1f} MB, exceeding Telegram's 20 MB standard Bot API download limit. "
-            "Enable a Local Telegram Bot API Server (BOT_API_LOCAL_MODE=true) to convert files up to 2 GB."
+        return await _download_via_mtproto(
+            f"Video is {size_mb:.1f} MB, exceeding Telegram's 20 MB standard Bot API download limit"
         )
 
     try:
         tg_file = await bot.get_file(file_id)
     except BadRequest as e:
         if "file is too big" in str(e).lower():
-            raise FileTooLargeForApiError(
-                "Telegram rejected getFile because the file exceeds the 20 MB standard Bot API limit. "
-                "Enable a Local Telegram Bot API Server (BOT_API_LOCAL_MODE=true) to convert files up to 2 GB."
-            ) from e
+            return await _download_via_mtproto(
+                "Telegram rejected getFile because the file exceeds the 20 MB standard Bot API limit"
+            )
         raise ConversionError(f"Failed to retrieve Telegram file info: {e}") from e
 
     raw_file_path = getattr(tg_file, "file_path", None)
@@ -641,13 +671,10 @@ async def download_telegram_media(
     estimated_bytes = int(file_size * 2.2) if file_size else 0
     check_disk_space(dest_dir, estimated_bytes)
 
-    ext = ""
-    if original_name:
-        ext = Path(original_name).suffix.lower()
-    if not ext and raw_file_path:
-        ext = Path(str(raw_file_path)).suffix.lower()
-    if not ext or len(ext) > 10:
-        ext = ".bin"
+    if ext == ".bin" and raw_file_path:
+        candidate_ext = Path(str(raw_file_path)).suffix.lower()
+        if candidate_ext and len(candidate_ext) <= 10:
+            ext = candidate_ext
 
     dest_path = dest_dir / f"source{ext}"
 
@@ -681,6 +708,12 @@ async def prepare_mp4_for_message(
     Deletes any downloaded source copy as soon as conversion finishes so peak
     disk usage stays minimal before uploading.
     """
+    if not is_ffmpeg_available():
+        raise ConversionError(
+            f"FFmpeg binary '{config.ffmpeg_path}' not found on server. "
+            "Install ffmpeg (e.g. 'sudo apt install -y ffmpeg') to enable MP4 conversion."
+        )
+
     extracted = extract_video_media(message)
     if extracted is None:
         raise ConversionError("Message does not contain a convertible video or video document.")
@@ -692,6 +725,8 @@ async def prepare_mp4_for_message(
 
     original_name = getattr(media, "file_name", None)
     file_size = getattr(media, "file_size", None)
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    message_id = getattr(message, "message_id", None)
 
     input_path, should_delete_input = await download_telegram_media(
         bot=bot,
@@ -699,6 +734,8 @@ async def prepare_mp4_for_message(
         dest_dir=temp_dir,
         original_name=original_name,
         file_size=file_size,
+        chat_id=chat_id,
+        message_id=message_id,
     )
 
     output_filename = build_mp4_filename(original_name)

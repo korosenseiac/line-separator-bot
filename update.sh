@@ -48,7 +48,19 @@ else
     echo -e "${YELLOW}[WARN] .git directory not found. Skipping git pull.${NC}"
 fi
 
-echo -e "\n${BLUE}[2/4] Updating Python dependencies...${NC}"
+echo -e "\n${BLUE}[2/4] Updating Python & system dependencies...${NC}"
+if ! command -v ffmpeg &>/dev/null; then
+    echo -e "${YELLOW}ffmpeg not found — installing for fast MP4 conversion...${NC}"
+    if command -v apt-get &>/dev/null; then
+        sudo apt-get update -y && sudo apt-get install -y ffmpeg
+    elif command -v dnf &>/dev/null; then
+        sudo dnf install -y ffmpeg
+    elif command -v yum &>/dev/null; then
+        sudo yum install -y ffmpeg
+    else
+        echo -e "${YELLOW}[WARN] Could not auto-install ffmpeg. Please install ffmpeg manually.${NC}"
+    fi
+fi
 if [ -d "$INSTALL_DIR/venv" ]; then
     "$INSTALL_DIR/venv/bin/pip" install --upgrade pip --quiet
     "$INSTALL_DIR/venv/bin/pip" install -r "$INSTALL_DIR/requirements.txt" --quiet

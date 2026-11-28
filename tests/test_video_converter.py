@@ -237,6 +237,40 @@ class TestFFmpegConversionIntegration(unittest.IsolatedAsyncioTestCase):
         probe = await converter.probe_video(out_allowed)
         self.assertEqual(probe.video_codec, "h264")
 
+    async def test_avi_h264_and_mpeg4_remux_and_msmpeg4_fallback(self):
+        avi_h264 = _generate_sample_video(
+            self.tmp_dir / "h264.avi",
+            "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=15",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "libmp3lame",
+        )
+        res_h264 = await converter.convert_to_mp4(avi_h264, self.tmp_dir / "h264.mp4")
+        self.assertEqual(res_h264.method, "remux")
+
+        avi_mpeg4 = _generate_sample_video(
+            self.tmp_dir / "divx.avi",
+            "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=15",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-c:v", "mpeg4",
+            "-c:a", "libmp3lame",
+        )
+        res_mpeg4 = await converter.convert_to_mp4(avi_mpeg4, self.tmp_dir / "divx.mp4")
+        self.assertEqual(res_mpeg4.method, "remux")
+
+        avi_msmpeg = _generate_sample_video(
+            self.tmp_dir / "old.avi",
+            "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=15",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-c:v", "msmpeg4v2",
+            "-c:a", "libmp3lame",
+        )
+        res_msmpeg = await converter.convert_to_mp4(avi_msmpeg, self.tmp_dir / "old.mp4")
+        self.assertEqual(res_msmpeg.method, "reencode_ultrafast")
+        probe = await converter.probe_video(self.tmp_dir / "old.mp4")
+        self.assertEqual(probe.video_codec, "h264")
+        self.assertEqual(probe.audio_codec, "aac")
+
 
 if TELEGRAM_AVAILABLE:
 
@@ -267,6 +301,7 @@ if TELEGRAM_AVAILABLE:
         ):
             self.id = 999
             self.calls = []
+            self.thread_calls = []
             self.sent_video_kwargs = []
             self.sent_media_groups = []
             self.created_message_ids = []
@@ -298,28 +333,33 @@ if TELEGRAM_AVAILABLE:
             self.tg_files[file_id] = tg_file
             return tg_file
 
-        async def send_message(self, chat_id, text):
+        async def send_message(self, chat_id, text, message_thread_id=None):
             self.calls.append(("send_message", text))
+            self.thread_calls.append(("send_message", message_thread_id))
             return MagicMock(message_id=self._alloc_id())
 
         async def send_video(self, **kwargs):
             self.calls.append(("send_video", kwargs.get("filename")))
+            self.thread_calls.append(("send_video", kwargs.get("message_thread_id")))
             self.sent_video_kwargs.append(kwargs)
             if not self._send_video_ok:
                 raise BadRequest("Upload failed")
             return MagicMock(message_id=self._alloc_id())
 
-        async def send_media_group(self, chat_id, media):
+        async def send_media_group(self, chat_id, media, message_thread_id=None):
             self.calls.append(("send_media_group", len(media)))
+            self.thread_calls.append(("send_media_group", message_thread_id))
             self.sent_media_groups.append(media)
             return [MagicMock(message_id=self._alloc_id()) for _ in media]
 
-        async def copy_message(self, chat_id, from_chat_id, message_id):
+        async def copy_message(self, chat_id, from_chat_id, message_id, message_thread_id=None):
             self.calls.append(("copy_message", message_id))
+            self.thread_calls.append(("copy_message", message_thread_id))
             return MagicMock(message_id=self._alloc_id())
 
-        async def copy_messages(self, chat_id, from_chat_id, message_ids):
+        async def copy_messages(self, chat_id, from_chat_id, message_ids, message_thread_id=None):
             self.calls.append(("copy_messages", tuple(message_ids)))
+            self.thread_calls.append(("copy_messages", message_thread_id))
             return [MagicMock(message_id=self._alloc_id()) for _ in message_ids]
 
         async def delete_message(self, chat_id, message_id):
@@ -511,6 +551,164 @@ if TELEGRAM_AVAILABLE:
             media_items = bot.sent_media_groups[0]
             self.assertEqual(len(media_items), 2)
             self.assertTrue(all(isinstance(item, InputMediaVideo) for item in media_items))
+
+        async def test_forum_topic_avi_conversion_and_separators_stay_in_topic(self):
+            avi_src = _generate_sample_video(
+                self.tmp_dir / "topic_clip.avi",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-c:v", "mpeg4",
+                "-c:a", "libmp3lame",
+            )
+            bot = ConversionFakeBot({"avi_1": avi_src})
+            msg = SimpleNamespace(
+                message_id=301,
+                chat=SimpleNamespace(id=-1000, is_forum=True),
+                is_topic_message=True,
+                message_thread_id=42,
+                video=None,
+                video_note=None,
+                animation=None,
+                document=SimpleNamespace(
+                    file_id="avi_1",
+                    mime_type="video/x-msvideo",
+                    file_name="topic_clip.avi",
+                    file_size=500_000,
+                ),
+                media_group_id=None,
+                caption="In topic",
+                caption_entities=None,
+                has_spoiler=False,
+                forward_origin=object(),
+            )
+
+            await handlers.process_single_video(-1000, msg, SimpleNamespace(bot=bot))
+
+            self.assertIn("send_video", bot.call_names())
+            self.assertEqual(bot.sent_video_kwargs[0]["filename"], "topic_clip.mp4")
+            # Every single outgoing message (top line, converted video, bottom line) must target topic 42
+            self.assertEqual(
+                bot.thread_calls,
+                [
+                    ("send_message", 42),
+                    ("send_video", 42),
+                    ("send_message", 42),
+                ],
+            )
+            self.assertIn(("delete_message", 301), bot.calls)
+
+        async def test_forum_topic_mp4_and_independent_separator_state_per_topic(self):
+            bot = ConversionFakeBot({})
+            msg_topic_a = SimpleNamespace(
+                message_id=401,
+                chat=SimpleNamespace(id=-1000, is_forum=True),
+                is_topic_message=True,
+                message_thread_id=42,
+                video=SimpleNamespace(file_id="mp4_a", mime_type="video/mp4", file_name="a.mp4"),
+                video_note=None,
+                animation=None,
+                document=None,
+                media_group_id=None,
+            )
+            msg_topic_b = SimpleNamespace(
+                message_id=402,
+                chat=SimpleNamespace(id=-1000, is_forum=True),
+                is_topic_message=True,
+                message_thread_id=99,
+                video=SimpleNamespace(file_id="mp4_b", mime_type="video/mp4", file_name="b.mp4"),
+                video_note=None,
+                animation=None,
+                document=None,
+                media_group_id=None,
+            )
+            msg_general = SimpleNamespace(
+                message_id=403,
+                chat=SimpleNamespace(id=-1000, is_forum=True),
+                is_topic_message=False,
+                message_thread_id=1,
+                video=SimpleNamespace(file_id="mp4_g", mime_type="video/mp4", file_name="g.mp4"),
+                video_note=None,
+                animation=None,
+                document=None,
+                media_group_id=None,
+            )
+
+            self.assertEqual(handlers.get_message_thread_id(msg_topic_a), 42)
+            self.assertEqual(handlers.get_message_thread_id(msg_topic_b), 99)
+            self.assertIsNone(handlers.get_message_thread_id(msg_general))
+
+            await handlers.process_single_video(-1000, msg_topic_a, SimpleNamespace(bot=bot))
+            await handlers.process_single_video(-1000, msg_topic_b, SimpleNamespace(bot=bot))
+            await handlers.process_single_video(-1000, msg_general, SimpleNamespace(bot=bot))
+
+            # Each topic independently gets [top, copy, bottom] in its own thread
+            self.assertEqual(
+                bot.thread_calls,
+                [
+                    ("send_message", 42), ("copy_message", 42), ("send_message", 42),
+                    ("send_message", 99), ("copy_message", 99), ("send_message", 99),
+                    ("send_message", None), ("copy_message", None), ("send_message", None),
+                ],
+            )
+
+        async def test_mtproto_2gb_download_and_upload_in_topic(self):
+            avi_src = _generate_sample_video(
+                self.tmp_dir / "huge.avi",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "libmp3lame",
+            )
+            bot = ConversionFakeBot({})
+            msg = SimpleNamespace(
+                message_id=501,
+                chat=SimpleNamespace(id=-1000, is_forum=True),
+                is_topic_message=True,
+                message_thread_id=77,
+                video=None,
+                video_note=None,
+                animation=None,
+                document=SimpleNamespace(
+                    file_id="avi_2gb",
+                    mime_type="video/x-msvideo",
+                    file_name="huge.avi",
+                    file_size=2 * 1024 * 1024 * 1024,
+                ),
+                media_group_id=None,
+                caption="2GB AVI",
+                caption_entities=None,
+                has_spoiler=False,
+                forward_origin=object(),
+            )
+
+            uploaded_calls = []
+
+            async def fake_mtproto_download(chat_id, message_id, dest_path):
+                shutil.copyfile(avi_src, dest_path)
+                return dest_path
+
+            async def fake_mtproto_upload(chat_id, video_path, **kwargs):
+                uploaded_calls.append((chat_id, video_path.exists(), kwargs))
+                return 9001
+
+            with patch("bot.converter.is_mtproto_available", return_value=True), \
+                 patch("bot.converter.download_message_media_mtproto", side_effect=fake_mtproto_download), \
+                 patch("bot.handlers.is_mtproto_available", return_value=True), \
+                 patch("bot.handlers.STANDARD_BOT_API_UPLOAD_LIMIT_BYTES", 1024), \
+                 patch("bot.handlers.upload_video_mtproto", side_effect=fake_mtproto_upload):
+                await handlers.process_single_video(-1000, msg, SimpleNamespace(bot=bot))
+
+            self.assertEqual(len(uploaded_calls), 1)
+            up_chat_id, existed_during_upload, up_kw = uploaded_calls[0]
+            self.assertEqual(up_chat_id, -1000)
+            self.assertTrue(existed_during_upload)
+            self.assertEqual(up_kw["message_thread_id"], 77)
+            self.assertEqual(up_kw["caption"], "2GB AVI")
+            self.assertIn(("delete_message", 501), bot.calls)
+            self.assertEqual(
+                bot.thread_calls,
+                [("send_message", 77), ("send_message", 77)],
+            )
 
 
 if __name__ == "__main__":

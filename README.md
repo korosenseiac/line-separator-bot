@@ -199,6 +199,9 @@ Every time you push new code or styles to GitHub, GitHub Actions will automatica
 | `CONVERSION_TIMEOUT_SEC` | `600` | Timeout in seconds per FFmpeg conversion |
 | `CONVERSION_TEMP_DIR` | *(empty)* | Custom directory for temporary conversion files (defaults to OS temp dir) |
 | `CONVERSION_MIN_FREE_MB` | `512` | Minimum free disk space required before converting (protects VPS disk) |
+| `TELEGRAM_API_ID` | *(empty)* | Free API ID from [my.telegram.org](https://my.telegram.org) — enables built-in 2 GB MTProto transfer (no Docker) |
+| `TELEGRAM_API_HASH` | *(empty)* | Free API Hash from [my.telegram.org](https://my.telegram.org) — enables built-in 2 GB MTProto transfer (no Docker) |
+| `MTPROTO_SESSION_PATH` | `bot_mtproto` | Session filename for the optional built-in Telethon MTProto client |
 | `BOT_API_BASE_URL` | *(empty)* | Custom / Local Telegram Bot API server URL (e.g. `http://127.0.0.1:8081`) for 2 GB file support |
 | `BOT_API_LOCAL_MODE` | `false` | Enable zero-RAM local file paths when using a Local Telegram Bot API Server (up to 2 GB) |
 | `TELEGRAM_MEDIA_TIMEOUT_SEC` | `600` | Timeout in seconds for large video downloads and uploads |
@@ -208,24 +211,32 @@ Every time you push new code or styles to GitHub, GitHub Actions will automatica
 
 ## 🎞️ Converting Large Videos (Up to 2 GB) on a Low-RAM VPS
 
-When a non-MP4 video arrives, the bot uses a **3-tier zero-compression strategy**:
+When a non-MP4 video arrives (including inside **Forum Topics**), the bot uses a **3-tier zero-compression strategy**:
 
-1. **Pure Lossless Remux (`-c:v copy -c:a copy`)** — Used for H.264 / H.265 / MPEG-4 / VP9 / AV1 videos with AAC/MP3 audio. Copies packets directly into a `+faststart` MP4 container with **zero re-encoding**, **~15–30 MB RAM**, and converts a **2 GB file in ~5–15 seconds** on SSD.
+1. **Pure Lossless Remux (`-c:v copy -c:a copy`)** — Used for H.264 / H.265 / MPEG-4 (`.avi` DivX/XviD) / VP9 / AV1 videos with AAC/MP3 audio. Copies packets directly into a `+faststart` MP4 container with **zero re-encoding**, **~15–30 MB RAM**, and converts a **2 GB file in ~5–15 seconds** on SSD.
 2. **Lossless Video + Audio-Only AAC (`-c:v copy -c:a aac`)** — Used when the video stream is MP4-compatible but audio is Opus/Vorbis/AC3/DTS/PCM. Video is never re-encoded.
 3. **Ultrafast Low-RAM Fallback (`libx264 -preset ultrafast`)** — Used only as a last resort for legacy codecs (VP8, WMV3, FLV1) that cannot be muxed into MP4, unless `CONVERSION_ALLOW_REENCODE=false`.
 
-### Unlocking 2 GB Files (Local Telegram Bot API Server)
+### Unlocking 2 GB Files
 
-Telegram's public cloud Bot API (`api.telegram.org`) limits bots to **20 MB downloads** and **50 MB uploads** (larger non-MP4 files automatically fall back to normal reposting so nothing is ever lost).
+Telegram's public cloud Bot API (`api.telegram.org`) limits bots to **20 MB downloads** and **50 MB uploads** (larger non-MP4 files automatically fall back to normal reposting so nothing is ever lost). You have **two ways** to unlock **2 GB** videos:
 
-To convert and upload non-MP4 videos **up to 2 GB** with zero Python RAM overhead:
-1. Run a [Local Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api) (e.g., uncomment the `telegram-bot-api` service in `docker-compose.yml` with your `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` from [my.telegram.org](https://my.telegram.org)).
-2. Set these in `.env` and restart the bot:
+#### Option 1 (Easiest for Low-RAM VPS — No Docker): Built-in MTProto (Telethon)
+1. Get your free `API_ID` and `API_HASH` from [https://my.telegram.org](https://my.telegram.org) (API development tools).
+2. Add them to `/opt/line-separator-bot/.env` and restart the bot:
+   ```bash
+   TELEGRAM_API_ID=12345678
+   TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+   ```
+3. The bot streams up to **2 GB** straight to/from disk using ~15–25 MB RAM.
+
+#### Option 2 (Docker): Local Telegram Bot API Server
+1. Uncomment the `telegram-bot-api` service in `docker-compose.yml` with your `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`.
+2. Set in `.env`:
    ```bash
    BOT_API_BASE_URL=http://127.0.0.1:8081
    BOT_API_LOCAL_MODE=true
    ```
-3. In local mode, FFmpeg reads the downloaded file straight off disk (no extra copy) and Telegram uploads the converted `.mp4` via `file://` URI with **zero RAM buffering**.
 
 ---
 

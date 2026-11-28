@@ -87,6 +87,9 @@ class BotConfig:
     bot_api_file_url: str = ""
     bot_api_local_mode: bool = False
     telegram_media_timeout_sec: float = 600.0
+    telegram_api_id: Optional[int] = None
+    telegram_api_hash: str = ""
+    mtproto_session_path: str = "bot_mtproto"
     log_level: str = "INFO"
 
     @classmethod
@@ -144,6 +147,12 @@ class BotConfig:
             os.getenv("TELEGRAM_MEDIA_TIMEOUT_SEC"), 600.0, minimum=10.0
         )
 
+        # Optional built-in MTProto (Telethon) settings for 2 GB transfers without Docker
+        api_id_raw = os.getenv("TELEGRAM_API_ID", "").strip()
+        telegram_api_id = int(api_id_raw) if api_id_raw.isdigit() and int(api_id_raw) > 0 else None
+        telegram_api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
+        mtproto_session_path = os.getenv("MTPROTO_SESSION_PATH", "bot_mtproto").strip() or "bot_mtproto"
+
         log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 
         return cls(
@@ -178,6 +187,9 @@ class BotConfig:
             bot_api_file_url=bot_api_file_url,
             bot_api_local_mode=bot_api_local_mode,
             telegram_media_timeout_sec=telegram_media_timeout_sec,
+            telegram_api_id=telegram_api_id,
+            telegram_api_hash=telegram_api_hash,
+            mtproto_session_path=mtproto_session_path,
             log_level=log_level,
         )
 

@@ -29,6 +29,12 @@ jobs:
             git fetch origin main || git fetch origin master
             git reset --hard origin/$(git branch --show-current)
 
+            # Ensure ffmpeg is installed for fast MP4 conversion
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+              echo "==> Installing ffmpeg..."
+              sudo apt-get update -y && sudo apt-get install -y ffmpeg
+            fi
+
             # Update Python dependencies
             echo "==> Updating Python dependencies..."
             /opt/line-separator-bot/venv/bin/pip install -r requirements.txt

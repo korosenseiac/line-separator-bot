@@ -136,6 +136,9 @@ class TestStylesAndConfig(unittest.TestCase):
                 "BOT_API_FILE_URL": "http://127.0.0.1:8081/file/bot",
                 "BOT_API_LOCAL_MODE": "true",
                 "TELEGRAM_MEDIA_TIMEOUT_SEC": "900",
+                "TELEGRAM_API_ID": "123456",
+                "TELEGRAM_API_HASH": "abcdef0123456789",
+                "MTPROTO_SESSION_PATH": "/tmp/bot_session",
             },
         ):
             conf = BotConfig.load_from_env()
@@ -154,6 +157,9 @@ class TestStylesAndConfig(unittest.TestCase):
         self.assertEqual(conf.bot_api_file_url, "http://127.0.0.1:8081/file/bot")
         self.assertTrue(conf.bot_api_local_mode)
         self.assertEqual(conf.telegram_media_timeout_sec, 900.0)
+        self.assertEqual(conf.telegram_api_id, 123456)
+        self.assertEqual(conf.telegram_api_hash, "abcdef0123456789")
+        self.assertEqual(conf.mtproto_session_path, "/tmp/bot_session")
 
     def test_mp4_conversion_settings_fall_back_on_invalid_values(self):
         import os

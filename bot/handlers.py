@@ -1,8 +1,10 @@
 """Message handlers and business logic for Telegram Video Line Separator Bot."""
 
 import asyncio
+import html
 import logging
 import shutil
+import sys
 import tempfile
 import time
 import weakref
@@ -23,31 +25,58 @@ from bot.converter import (
     InsufficientDiskSpaceError,
     STANDARD_BOT_API_UPLOAD_LIMIT_BYTES,
     VIDEO_EXTENSIONS,
+    extract_video_media,
     is_ffmpeg_available,
     needs_mp4_conversion,
     prepare_mp4_for_message,
 )
+from bot.mtproto import is_mtproto_available, upload_video_mtproto
 from bot.styles import get_available_styles, get_separators
 
 logger = logging.getLogger(__name__)
 
 # In-memory runtime state per chat
-# chat_id -> {"last_was_separator": bool, "style": str}
+# chat_id -> {"last_was_separator": bool, "last_was_separator_by_thread": {thread_id: bool}, "style": str}
 _chat_state: Dict[int, Dict] = {}
-# Event-loop-scoped per-chat locks so concurrent album flushes and single videos
-# in the same chat never interleave their [top] -> [video] -> [bottom] sequences.
-_chat_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]" = (
+# chat_id -> human-readable summary of the most recent conversion attempt (shown in /status)
+_last_conversion_status: Dict[int, str] = {}
+# Event-loop-scoped per-(chat, thread) locks so concurrent album flushes and single videos
+# in the same topic never interleave their [top] -> [video] -> [bottom] sequences.
+_chat_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[Tuple[int, Optional[int]], asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
 
 
-def _get_chat_lock(chat_id: int) -> asyncio.Lock:
+def get_message_thread_id(message: Optional[Message]) -> Optional[int]:
+    """Return the forum topic thread ID for non-General forum topics, else ``None``."""
+    if not message:
+        return None
+    thread_id = getattr(message, "message_thread_id", None)
+    if not isinstance(thread_id, int):
+        return None
+    if getattr(message, "is_topic_message", False) is True:
+        return thread_id
+    chat = getattr(message, "chat", None)
+    if getattr(chat, "is_forum", False) is True and thread_id > 1:
+        return thread_id
+    return None
+
+
+def _thread_kwargs(message_thread_id: Optional[int]) -> Dict:
+    """Return ``{'message_thread_id': id}`` only when posting inside a named forum topic."""
+    if message_thread_id is not None:
+        return {"message_thread_id": message_thread_id}
+    return {}
+
+
+def _get_chat_lock(chat_id: int, message_thread_id: Optional[int] = None) -> asyncio.Lock:
     loop = asyncio.get_running_loop()
     locks = _chat_locks.setdefault(loop, {})
-    lock = locks.get(chat_id)
+    key = (chat_id, message_thread_id)
+    lock = locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
-        locks[chat_id] = lock
+        locks[key] = lock
     return lock
 
 
@@ -55,17 +84,31 @@ def _get_chat_state(chat_id: int) -> Dict:
     if chat_id not in _chat_state:
         _chat_state[chat_id] = {
             "last_was_separator": False,
+            "last_was_separator_by_thread": {},
             "style": config.separator_style,
         }
     return _chat_state[chat_id]
 
 
-def is_last_separator(chat_id: int) -> bool:
-    return _get_chat_state(chat_id).get("last_was_separator", False)
+def is_last_separator(chat_id: int, message_thread_id: Optional[int] = None) -> bool:
+    state = _get_chat_state(chat_id)
+    by_thread = state.setdefault("last_was_separator_by_thread", {})
+    if message_thread_id in by_thread:
+        return by_thread[message_thread_id]
+    if message_thread_id is None:
+        return state.get("last_was_separator", False)
+    return False
 
 
-def set_last_separator(chat_id: int, status: bool) -> None:
-    _get_chat_state(chat_id)["last_was_separator"] = status
+def set_last_separator(
+    chat_id: int,
+    status: bool,
+    message_thread_id: Optional[int] = None,
+) -> None:
+    state = _get_chat_state(chat_id)
+    state.setdefault("last_was_separator_by_thread", {})[message_thread_id] = status
+    if message_thread_id is None:
+        state["last_was_separator"] = status
 
 
 def get_chat_style(chat_id: int) -> str:
@@ -252,13 +295,19 @@ async def _call_api(
     raise RuntimeError(f"{description} failed in chat {chat_id} for an unknown reason")
 
 
-async def _send_separator(chat_id: int, text: str, context: ContextTypes.DEFAULT_TYPE) -> bool:
+async def _send_separator(
+    chat_id: int,
+    text: str,
+    context: ContextTypes.DEFAULT_TYPE,
+    message_thread_id: Optional[int] = None,
+) -> bool:
     """Send a single separator line. Returns True only when it was delivered."""
+    thread_kw = _thread_kwargs(message_thread_id)
     try:
         await _call_api(
             chat_id,
             "sending a separator",
-            lambda: context.bot.send_message(chat_id=chat_id, text=text),
+            lambda: context.bot.send_message(chat_id=chat_id, text=text, **thread_kw),
         )
         return True
     except Exception as e:
@@ -294,12 +343,14 @@ async def _copy_message(
     chat_id: int,
     message_id: int,
     context: ContextTypes.DEFAULT_TYPE,
+    message_thread_id: Optional[int] = None,
 ) -> Optional[int]:
-    """Repost (copy) a message into the same chat, returning the new message ID.
+    """Repost (copy) a message into the same chat (and topic), returning the new message ID.
 
     Telegram can only copy a message that still exists, so this MUST always be
     called *before* the source message is deleted.
     """
+    thread_kw = _thread_kwargs(message_thread_id)
     try:
         copied = await _call_api(
             chat_id,
@@ -308,6 +359,7 @@ async def _copy_message(
                 chat_id=chat_id,
                 from_chat_id=chat_id,
                 message_id=message_id,
+                **thread_kw,
             ),
         )
         return copied.message_id
@@ -320,8 +372,10 @@ async def _copy_media_group(
     chat_id: int,
     message_ids: List[int],
     context: ContextTypes.DEFAULT_TYPE,
+    message_thread_id: Optional[int] = None,
 ) -> List[int]:
-    """Repost an album, returning the message IDs of the copies actually created."""
+    """Repost an album into the same chat (and topic), returning the created message IDs."""
+    thread_kw = _thread_kwargs(message_thread_id)
     if hasattr(context.bot, "copy_messages"):
         try:
             copied = await _call_api(
@@ -331,6 +385,7 @@ async def _copy_media_group(
                     chat_id=chat_id,
                     from_chat_id=chat_id,
                     message_ids=message_ids,
+                    **thread_kw,
                 ),
             )
             return [item.message_id for item in copied]
@@ -342,7 +397,9 @@ async def _copy_media_group(
 
     copied_ids: List[int] = []
     for message_id in message_ids:
-        new_id = await _copy_message(chat_id, message_id, context)
+        new_id = await _copy_message(
+            chat_id, message_id, context, message_thread_id=message_thread_id
+        )
         if new_id is not None:
             copied_ids.append(new_id)
     return copied_ids
@@ -442,8 +499,9 @@ async def _send_converted_video(
     result: ConversionResult,
     filename: str,
     context: ContextTypes.DEFAULT_TYPE,
+    message_thread_id: Optional[int] = None,
 ) -> Optional[int]:
-    """Upload a converted MP4 video, returning the new message ID or ``None``."""
+    """Upload a converted MP4 video into the target chat/topic, returning message ID or ``None``."""
     is_standard_cloud_api = (not config.bot_api_local_mode) and (not config.bot_api_base_url)
     try:
         output_size = result.output_path.stat().st_size
@@ -451,33 +509,59 @@ async def _send_converted_video(
         logger.error(f"Converted MP4 file missing for message {message.message_id}: {e}")
         return None
 
-    if is_standard_cloud_api and output_size > STANDARD_BOT_API_UPLOAD_LIMIT_BYTES:
-        size_mb = output_size / (1024 * 1024)
-        logger.warning(
-            f"Converted MP4 for message {message.message_id} is {size_mb:.1f} MB, exceeding "
-            "Telegram's 50 MB standard Bot API upload limit. Enable Local Bot API Server "
-            "(BOT_API_LOCAL_MODE=true) for uploads up to 2 GB."
-        )
-        return None
-
     orig_video = getattr(message, "video", None)
     width = result.width or getattr(orig_video, "width", None)
     height = result.height or getattr(orig_video, "height", None)
     duration = result.duration or getattr(orig_video, "duration", None)
+    caption = getattr(message, "caption", None)
+    has_spoiler = bool(getattr(message, "has_spoiler", False))
+
+    if is_standard_cloud_api and output_size > STANDARD_BOT_API_UPLOAD_LIMIT_BYTES:
+        size_mb = output_size / (1024 * 1024)
+        if is_mtproto_available():
+            try:
+                logger.info(
+                    f"Uploading converted MP4 ({size_mb:.1f} MB) for message {message.message_id} "
+                    f"via built-in MTProto (topic={message_thread_id})..."
+                )
+                return await upload_video_mtproto(
+                    chat_id,
+                    result.output_path,
+                    message_thread_id=message_thread_id,
+                    caption=caption,
+                    width=width,
+                    height=height,
+                    duration=duration,
+                    thumbnail_path=result.thumbnail_path,
+                    has_spoiler=has_spoiler,
+                )
+            except Exception as e:
+                logger.error(
+                    f"MTProto upload failed for message {message.message_id} in chat {chat_id}: {e}"
+                )
+                return None
+
+        logger.warning(
+            f"Converted MP4 for message {message.message_id} is {size_mb:.1f} MB, exceeding "
+            "Telegram's 50 MB standard Bot API upload limit. Set TELEGRAM_API_ID & TELEGRAM_API_HASH "
+            "in .env (built-in MTProto) or enable Local Bot API Server (BOT_API_LOCAL_MODE=true) "
+            "for uploads up to 2 GB."
+        )
+        return None
 
     kwargs: Dict = {
         "chat_id": chat_id,
         "video": result.output_path,  # Path is retry-safe and zero-RAM in local_mode
         "filename": filename,
         "supports_streaming": True,
+        **_thread_kwargs(message_thread_id),
     }
-    caption = getattr(message, "caption", None)
     if caption is not None:
         kwargs["caption"] = caption
     caption_entities = getattr(message, "caption_entities", None)
     if caption_entities:
         kwargs["caption_entities"] = caption_entities
-    if getattr(message, "has_spoiler", False):
+    if has_spoiler:
         kwargs["has_spoiler"] = True
     if width:
         kwargs["width"] = width
@@ -548,23 +632,38 @@ async def process_single_video(
 
     If the incoming video is not in MP4 format and conversion is enabled, it is
     remuxed to MP4 first (zero compression) and uploaded before the original is
-    deleted. On any conversion or upload failure, the bot falls back cleanly to
-    reposting the original message so no video is ever lost.
+    deleted. Forum topic ``message_thread_id`` is preserved for all messages.
+    On any conversion or upload failure, the bot falls back cleanly to reposting
+    the original message so no video is ever lost.
     """
-    async with _get_chat_lock(chat_id):
+    thread_id = get_message_thread_id(message)
+    async with _get_chat_lock(chat_id, thread_id):
         top_line, bottom_line = get_active_separators_for_chat(chat_id)
-        need_top_line = not is_last_separator(chat_id)
+        need_top_line = not is_last_separator(chat_id, thread_id)
 
         # "append" mode - or "repost" mode without the required admin right - keeps the
         # original video untouched and only closes it with a bottom line.
         if config.bot_mode != "repost" or not await _can_delete_messages(chat_id, context):
-            delivered = await _send_separator(chat_id, bottom_line, context)
-            set_last_separator(chat_id, delivered)
+            delivered = await _send_separator(
+                chat_id, bottom_line, context, message_thread_id=thread_id
+            )
+            set_last_separator(chat_id, delivered, thread_id)
             return
+
+        should_convert = needs_mp4_conversion(message)
+        extracted = extract_video_media(message)
+        if extracted is not None:
+            media_obj, media_kind = extracted
+            logger.info(
+                f"Processing {media_kind} msg={message.message_id} chat={chat_id} "
+                f"topic={thread_id} name={getattr(media_obj, 'file_name', None)!r} "
+                f"mime={getattr(media_obj, 'mime_type', None)!r} "
+                f"size={getattr(media_obj, 'file_size', None)} convert={should_convert}"
+            )
 
         # Convert non-MP4 videos before sending any separator so a conversion error
         # can seamlessly fall back to the standard copy_message flow.
-        if needs_mp4_conversion(message):
+        if should_convert:
             tmp_dir = Path(
                 tempfile.mkdtemp(prefix="tg_mp4_", dir=config.conversion_temp_dir or None)
             )
@@ -572,35 +671,55 @@ async def process_single_video(
                 result, out_name = await prepare_mp4_for_message(context.bot, message, tmp_dir)
 
                 if need_top_line:
-                    await _send_separator(chat_id, top_line, context)
+                    await _send_separator(chat_id, top_line, context, message_thread_id=thread_id)
 
                 sent_message_id = await _send_converted_video(
-                    chat_id, message, result, out_name, context
+                    chat_id,
+                    message,
+                    result,
+                    out_name,
+                    context,
+                    message_thread_id=thread_id,
                 )
 
                 if sent_message_id is None:
+                    _last_conversion_status[chat_id] = (
+                        f"⚠️ Converted {out_name} ({result.method}) but upload failed; "
+                        "reposted original."
+                    )
                     # Upload failed (e.g. >50 MB on standard API): fall back to reposting original.
-                    copied_id = await _copy_message(chat_id, message.message_id, context)
+                    copied_id = await _copy_message(
+                        chat_id, message.message_id, context, message_thread_id=thread_id
+                    )
                     if copied_id is not None:
                         if not await _delete_message(chat_id, message.message_id, context):
                             await _delete_message(chat_id, copied_id, context)
                 else:
+                    _last_conversion_status[chat_id] = (
+                        f"✅ {out_name} ({result.method}, {result.elapsed_sec:.1f}s)"
+                    )
                     if not await _delete_message(chat_id, message.message_id, context):
                         await _delete_message(chat_id, sent_message_id, context)
 
-                delivered = await _send_separator(chat_id, bottom_line, context)
-                set_last_separator(chat_id, delivered)
+                delivered = await _send_separator(
+                    chat_id, bottom_line, context, message_thread_id=thread_id
+                )
+                set_last_separator(chat_id, delivered, thread_id)
                 return
             except FileTooLargeForApiError as e:
+                _last_conversion_status[chat_id] = f"⚠️ Skipped: {e}"
                 logger.warning(f"Skipping MP4 conversion for message {message.message_id}: {e}")
             except InsufficientDiskSpaceError as e:
+                _last_conversion_status[chat_id] = f"❌ Disk space: {e}"
                 logger.error(f"Skipping MP4 conversion for message {message.message_id}: {e}")
             except ConversionError as e:
+                _last_conversion_status[chat_id] = f"❌ Failed: {e}"
                 logger.warning(
                     f"MP4 conversion failed for message {message.message_id} in chat {chat_id}: {e}. "
                     "Falling back to reposting original."
                 )
             except Exception as e:
+                _last_conversion_status[chat_id] = f"❌ Error: {e}"
                 logger.error(
                     f"Unexpected error converting message {message.message_id} in chat {chat_id}: {e}",
                     exc_info=True,
@@ -610,16 +729,20 @@ async def process_single_video(
 
         # 1. Top separator first, so it lands above the reposted video.
         if need_top_line:
-            await _send_separator(chat_id, top_line, context)
+            await _send_separator(chat_id, top_line, context, message_thread_id=thread_id)
 
         # 2. Repost the video while the original message still exists.
-        copied_message_id = await _copy_message(chat_id, message.message_id, context)
+        copied_message_id = await _copy_message(
+            chat_id, message.message_id, context, message_thread_id=thread_id
+        )
 
         if copied_message_id is None:
             # The video could not be reposted (e.g. protected content). Never delete the
             # original in that case: keep the video and fall back to appending a line.
-            delivered = await _send_separator(chat_id, bottom_line, context)
-            set_last_separator(chat_id, delivered)
+            delivered = await _send_separator(
+                chat_id, bottom_line, context, message_thread_id=thread_id
+            )
+            set_last_separator(chat_id, delivered, thread_id)
             return
 
         # 3. Remove the original only after the repost succeeded.
@@ -631,8 +754,10 @@ async def process_single_video(
         # 4. Bottom separator. A chat only counts as "closed" when a separator really
         #    landed last, so a flood-control failure cannot swallow the next video's
         #    top line.
-        delivered = await _send_separator(chat_id, bottom_line, context)
-        set_last_separator(chat_id, delivered)
+        delivered = await _send_separator(
+            chat_id, bottom_line, context, message_thread_id=thread_id
+        )
+        set_last_separator(chat_id, delivered, thread_id)
 
 
 async def process_media_group(
@@ -643,18 +768,24 @@ async def process_media_group(
     """Process an album of video messages grouped inside one separator pair.
 
     The album is reposted *before* the originals are deleted. Any non-MP4 items
-    in the album are converted to MP4 first when conversion is enabled.
+    in the album are converted to MP4 first when conversion is enabled. Forum
+    topic ``message_thread_id`` is preserved for all messages.
     """
-    async with _get_chat_lock(chat_id):
+    thread_id = next((t for t in (get_message_thread_id(m) for m in messages) if t is not None), None)
+    thread_kw = _thread_kwargs(thread_id)
+
+    async with _get_chat_lock(chat_id, thread_id):
         top_line, bottom_line = get_active_separators_for_chat(chat_id)
-        need_top_line = not is_last_separator(chat_id)
+        need_top_line = not is_last_separator(chat_id, thread_id)
         message_ids = [m.message_id for m in messages]
 
         # "append" mode - or "repost" mode without the required admin right - keeps the
         # original album untouched and only closes it with a bottom line.
         if config.bot_mode != "repost" or not await _can_delete_messages(chat_id, context):
-            delivered = await _send_separator(chat_id, bottom_line, context)
-            set_last_separator(chat_id, delivered)
+            delivered = await _send_separator(
+                chat_id, bottom_line, context, message_thread_id=thread_id
+            )
+            set_last_separator(chat_id, delivered, thread_id)
             return
 
         # Convert non-MP4 items in the album when present.
@@ -673,7 +804,7 @@ async def process_media_group(
                         )
 
                 if need_top_line:
-                    await _send_separator(chat_id, top_line, context)
+                    await _send_separator(chat_id, top_line, context, message_thread_id=thread_id)
 
                 sent_ids: List[int] = []
                 can_batch_video_album = (
@@ -697,6 +828,7 @@ async def process_media_group(
                             lambda: context.bot.send_media_group(
                                 chat_id=chat_id,
                                 media=media_items,
+                                **thread_kw,
                             ),
                         )
                         sent_ids = [item.message_id for item in sent_messages]
@@ -712,14 +844,24 @@ async def process_media_group(
                         if msg.message_id in converted:
                             result, out_name = converted[msg.message_id]
                             new_id = await _send_converted_video(
-                                chat_id, msg, result, out_name, context
+                                chat_id,
+                                msg,
+                                result,
+                                out_name,
+                                context,
+                                message_thread_id=thread_id,
                             )
                         else:
-                            new_id = await _copy_message(chat_id, msg.message_id, context)
+                            new_id = await _copy_message(
+                                chat_id, msg.message_id, context, message_thread_id=thread_id
+                            )
                         if new_id is not None:
                             sent_ids.append(new_id)
 
                 if len(sent_ids) == len(message_ids):
+                    _last_conversion_status[chat_id] = (
+                        f"✅ Converted {len(converted)} album video(s) to MP4"
+                    )
                     all_deleted = True
                     for message_id in message_ids:
                         if not await _delete_message(chat_id, message_id, context):
@@ -728,6 +870,9 @@ async def process_media_group(
                         for sent_id in sent_ids:
                             await _delete_message(chat_id, sent_id, context)
                 else:
+                    _last_conversion_status[chat_id] = (
+                        f"⚠️ Converted album upload incomplete ({len(sent_ids)}/{len(message_ids)})."
+                    )
                     logger.warning(
                         f"Converted album repost in chat {chat_id} incomplete "
                         f"({len(sent_ids)}/{len(message_ids)} items sent). Keeping the originals."
@@ -735,15 +880,19 @@ async def process_media_group(
                     for sent_id in sent_ids:
                         await _delete_message(chat_id, sent_id, context)
 
-                delivered = await _send_separator(chat_id, bottom_line, context)
-                set_last_separator(chat_id, delivered)
+                delivered = await _send_separator(
+                    chat_id, bottom_line, context, message_thread_id=thread_id
+                )
+                set_last_separator(chat_id, delivered, thread_id)
                 return
             except (FileTooLargeForApiError, InsufficientDiskSpaceError, ConversionError) as e:
+                _last_conversion_status[chat_id] = f"⚠️ Album skipped: {e}"
                 logger.warning(
                     f"Album MP4 conversion failed in chat {chat_id}: {e}. "
                     "Falling back to reposting original album."
                 )
             except Exception as e:
+                _last_conversion_status[chat_id] = f"❌ Album error: {e}"
                 logger.error(
                     f"Unexpected error converting album in chat {chat_id}: {e}",
                     exc_info=True,
@@ -753,10 +902,12 @@ async def process_media_group(
 
         # 1. Top separator first, so it lands above the reposted album.
         if need_top_line:
-            await _send_separator(chat_id, top_line, context)
+            await _send_separator(chat_id, top_line, context, message_thread_id=thread_id)
 
         # 2. Repost the album while the original messages still exist.
-        copied_ids = await _copy_media_group(chat_id, message_ids, context)
+        copied_ids = await _copy_media_group(
+            chat_id, message_ids, context, message_thread_id=thread_id
+        )
 
         if len(copied_ids) == len(message_ids):
             # 3. Delete the originals only when every album item was reposted.
@@ -782,8 +933,10 @@ async def process_media_group(
         # 4. Bottom separator. A chat only counts as "closed" when a separator really
         #    landed last, so a flood-control failure cannot swallow the next album's
         #    top line.
-        delivered = await _send_separator(chat_id, bottom_line, context)
-        set_last_separator(chat_id, delivered)
+        delivered = await _send_separator(
+            chat_id, bottom_line, context, message_thread_id=thread_id
+        )
+        set_last_separator(chat_id, delivered, thread_id)
 
 
 # ==============================================================================
@@ -806,10 +959,10 @@ async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_
     if not is_chat_allowed(chat_id):
         return
 
-    # If it is NOT a video post, clear the separator state
+    # If it is NOT a video post, clear the separator state for this topic/chat
     if not is_video_message(message):
-        # A normal message arrived, so future videos will need a top separator
-        set_last_separator(chat_id, False)
+        # A normal message arrived, so future videos in this topic will need a top separator
+        set_last_separator(chat_id, False, get_message_thread_id(message))
         return
 
     # If it has a media group ID (album):
@@ -949,17 +1102,35 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     style = get_chat_style(chat.id)
     top, bottom = get_active_separators_for_chat(chat.id)
 
+    if config.bot_api_local_mode:
+        large_file_mode = "✅ Local Bot API (up to 2 GB)"
+    elif is_mtproto_available():
+        large_file_mode = "✅ Built-in MTProto / Telethon (up to 2 GB)"
+    else:
+        large_file_mode = (
+            "⚠️ Standard API (20 MB limit — set TELEGRAM_API_ID & TELEGRAM_API_HASH "
+            "in .env for 2 GB)"
+        )
+
+    thread_id = get_message_thread_id(update.effective_message)
     status_lines = [
         "🤖 <b>Bot Status & Diagnostic Report</b>\n",
         f"• <b>Status:</b> 🟢 Running",
         f"• <b>Chat ID:</b> <code>{chat.id}</code>",
         f"• <b>Chat Type:</b> <code>{chat.type}</code>",
+    ]
+    if thread_id is not None:
+        status_lines.append(f"• <b>Topic Thread ID:</b> <code>{thread_id}</code>")
+    status_lines.extend([
         f"• <b>Mode:</b> <code>{mode}</code>",
         f"• <b>Current Style:</b> <code>{style}</code>",
         f"• <b>MP4 Auto-Convert:</b> {'✅ Enabled' if config.convert_non_mp4_to_mp4 else '❌ Disabled'}",
-        f"• <b>FFmpeg:</b> {'✅ Available' if is_ffmpeg_available() else '❌ Missing'}",
-        f"• <b>Large File Mode (2 GB):</b> {'✅ Local Bot API' if config.bot_api_local_mode else 'ℹ️ Standard API (20 MB limit)'}",
-    ]
+        f"• <b>FFmpeg:</b> {'✅ Available' if is_ffmpeg_available() else '❌ Missing (run: sudo apt install -y ffmpeg)'}",
+        f"• <b>Large File Mode (2 GB):</b> {large_file_mode}",
+    ])
+    last_conv = _last_conversion_status.get(chat.id)
+    if last_conv:
+        status_lines.append(f"• <b>Last Conversion:</b> {html.escape(last_conv)}")
 
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         is_admin = bot_member and bot_member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
@@ -1032,17 +1203,33 @@ async def handle_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         log_out, _ = await log_proc.communicate()
         latest_commit = log_out.decode().strip() or "Latest version"
 
-        # 3. Update pip dependencies
+        # 3. Update pip dependencies inside the active interpreter's venv
         pip_proc = await asyncio.create_subprocess_shell(
-            "pip install -r requirements.txt --quiet",
+            f'"{sys.executable}" -m pip install -r requirements.txt --quiet',
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         await pip_proc.communicate()
 
+        # 4. Ensure ffmpeg is installed for MP4 conversion (non-fatal if no apt/sudo)
+        if not is_ffmpeg_available():
+            try:
+                ff_proc = await asyncio.create_subprocess_shell(
+                    "if command -v apt-get >/dev/null 2>&1; then "
+                    "sudo -n apt-get update -y && sudo -n apt-get install -y ffmpeg; "
+                    "fi",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await ff_proc.communicate()
+            except Exception:
+                pass
+
+        ffmpeg_state = "✅ Available" if is_ffmpeg_available() else "❌ Missing (run: sudo apt install -y ffmpeg)"
         await status_msg.edit_text(
             f"✅ <b>Update Successful!</b>\n\n"
-            f"📦 <b>Commit:</b> <code>{latest_commit}</code>\n\n"
+            f"📦 <b>Commit:</b> <code>{latest_commit}</code>\n"
+            f"🎞️ <b>FFmpeg:</b> {ffmpeg_state}\n\n"
             "♻️ <b>Restarting bot service...</b> Please wait a few moments for the new version to become active.",
             parse_mode=ParseMode.HTML,
         )
@@ -1054,7 +1241,6 @@ async def handle_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         except Exception:
             pass
 
-        import sys
         sys.exit(0)
 
     except Exception as e:
