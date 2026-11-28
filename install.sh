@@ -33,13 +33,13 @@ fi
 echo -e "\n${BLUE}[1/6] Detecting operating system and installing dependencies...${NC}"
 if command -v apt-get &>/dev/null; then
     apt-get update -y
-    apt-get install -y python3 python3-pip python3-venv git curl
+    apt-get install -y python3 python3-pip python3-venv git curl ffmpeg
 elif command -v dnf &>/dev/null; then
-    dnf install -y python3 python3-pip python3-virtualenv git curl
+    dnf install -y python3 python3-pip python3-virtualenv git curl ffmpeg
 elif command -v yum &>/dev/null; then
-    yum install -y python3 python3-pip git curl
+    yum install -y python3 python3-pip git curl ffmpeg
 else
-    echo -e "${YELLOW}[WARN] Unknown package manager. Please ensure python3, pip, venv, and git are installed.${NC}"
+    echo -e "${YELLOW}[WARN] Unknown package manager. Please ensure python3, pip, venv, git, and ffmpeg are installed.${NC}"
 fi
 
 echo -e "\n${BLUE}[2/6] Setting up project directory at ${INSTALL_DIR}...${NC}"

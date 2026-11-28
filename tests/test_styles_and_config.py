@@ -115,6 +115,68 @@ class TestStylesAndConfig(unittest.TestCase):
         self.assertEqual(conf.permission_cache_ttl_sec, 300.0)
         self.assertEqual(conf.min_send_interval_sec, 0.0)
 
+    def test_mp4_conversion_and_bot_api_settings_from_env(self):
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(
+            os.environ,
+            {
+                "CONVERT_NON_MP4_TO_MP4": "false",
+                "CONVERT_FORWARDED_ONLY": "true",
+                "CONVERSION_ALLOW_REENCODE": "false",
+                "CONVERSION_MAX_CONCURRENT": "2",
+                "CONVERSION_FFMPEG_THREADS": "4",
+                "CONVERSION_TIMEOUT_SEC": "300",
+                "CONVERSION_TEMP_DIR": "/tmp/custom_mp4",
+                "CONVERSION_MIN_FREE_MB": "1024",
+                "FFMPEG_PATH": "/usr/bin/ffmpeg",
+                "FFPROBE_PATH": "/usr/bin/ffprobe",
+                "BOT_API_BASE_URL": "http://127.0.0.1:8081",
+                "BOT_API_FILE_URL": "http://127.0.0.1:8081/file/bot",
+                "BOT_API_LOCAL_MODE": "true",
+                "TELEGRAM_MEDIA_TIMEOUT_SEC": "900",
+            },
+        ):
+            conf = BotConfig.load_from_env()
+
+        self.assertFalse(conf.convert_non_mp4_to_mp4)
+        self.assertTrue(conf.convert_forwarded_only)
+        self.assertFalse(conf.conversion_allow_reencode)
+        self.assertEqual(conf.conversion_max_concurrent, 2)
+        self.assertEqual(conf.conversion_ffmpeg_threads, 4)
+        self.assertEqual(conf.conversion_timeout_sec, 300.0)
+        self.assertEqual(conf.conversion_temp_dir, "/tmp/custom_mp4")
+        self.assertEqual(conf.conversion_min_free_mb, 1024)
+        self.assertEqual(conf.ffmpeg_path, "/usr/bin/ffmpeg")
+        self.assertEqual(conf.ffprobe_path, "/usr/bin/ffprobe")
+        self.assertEqual(conf.bot_api_base_url, "http://127.0.0.1:8081")
+        self.assertEqual(conf.bot_api_file_url, "http://127.0.0.1:8081/file/bot")
+        self.assertTrue(conf.bot_api_local_mode)
+        self.assertEqual(conf.telegram_media_timeout_sec, 900.0)
+
+    def test_mp4_conversion_settings_fall_back_on_invalid_values(self):
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(
+            os.environ,
+            {
+                "CONVERSION_MAX_CONCURRENT": "0",
+                "CONVERSION_FFMPEG_THREADS": "-5",
+                "CONVERSION_TIMEOUT_SEC": "1",
+                "CONVERSION_MIN_FREE_MB": "-100",
+                "TELEGRAM_MEDIA_TIMEOUT_SEC": "nope",
+            },
+        ):
+            conf = BotConfig.load_from_env()
+
+        self.assertEqual(conf.conversion_max_concurrent, 1)
+        self.assertEqual(conf.conversion_ffmpeg_threads, 1)
+        self.assertEqual(conf.conversion_timeout_sec, 10.0)
+        self.assertEqual(conf.conversion_min_free_mb, 0)
+        self.assertEqual(conf.telegram_media_timeout_sec, 600.0)
+
 
 if __name__ == "__main__":
     unittest.main()

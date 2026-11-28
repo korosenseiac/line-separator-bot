@@ -19,7 +19,8 @@ Videos are forwarded or uploaded to your group...
 - **✨ Intelligent Separator Flow**: Eliminates clumsy duplicate lines when multiple videos are posted consecutively. Only a single elegant separator appears between back-to-back videos.
 - **📦 Album & Media Group Debounce**: If someone sends or forwards an album of 3 or 4 videos at once, they are cleanly grouped inside one top line and one bottom line.
 - **🎨 Premium Preset Styles**: Choose between several curated aesthetic styles or define your own custom borders.
-- **⚡ Zero Loss Quality**: Uses Telegram's instant `copy_message` API—videos are not downloaded or re-compressed on your server.
+- **⚡ Zero Loss Quality**: Uses Telegram's instant `copy_message` API for MP4 videos—already-MP4 videos are not downloaded or re-compressed.
+- **🎞️ Ultra-Fast Non-MP4 ➔ MP4 Remuxing**: Automatically converts forwarded/uploaded non-MP4 videos (`.mkv`, `.mov`, `.avi`, `.webm`, `.ts`, `.flv`, etc.) to streamable `.mp4` using lossless FFmpeg stream copy (`-c copy`) with zero compression—even 2 GB files convert in seconds using ~15–30 MB RAM on low-RAM VPS.
 - **🚀 1-Click VPS Installer**: Automated bash script sets up Python, dependencies, and `systemd` background service in under 60 seconds.
 - **🔄 Keep Running 24/7**: Configured as a Linux `systemd` service that keeps running even after you exit your SSH terminal, and auto-restarts on server reboot or crashes.
 - **⚡ Automated CI/CD**: Push updates to GitHub, and GitHub Actions automatically updates and restarts the bot on your VPS with zero downtime.
@@ -190,7 +191,41 @@ Every time you push new code or styles to GitHub, GitHub Actions will automatica
 | `MAX_FLOOD_WAIT_SEC` | `120` | Give up (and fall back) instead of waiting longer than this for flood control |
 | `PERMISSION_CACHE_TTL_SEC` | `300` | Seconds to cache the bot's "Delete Messages" permission per chat (`0` = always ask Telegram) |
 | `MIN_SEND_INTERVAL_SEC` | `0` | Optional minimum delay between the bot's own messages in a chat (`0` = disabled) |
+| `CONVERT_NON_MP4_TO_MP4` | `true` | Automatically convert non-MP4 videos (`.mkv`, `.mov`, `.avi`, `.webm`, `.ts`, etc.) to `.mp4` before reposting |
+| `CONVERT_FORWARDED_ONLY` | `false` | If `true`, only convert forwarded non-MP4 videos (leave `false` to convert both forwards and uploads) |
+| `CONVERSION_ALLOW_REENCODE` | `true` | Allow ultrafast low-RAM fallback re-encode only when the video codec cannot be remuxed (e.g. VP8/WMV) |
+| `CONVERSION_MAX_CONCURRENT` | `1` | Max simultaneous FFmpeg conversions (keep `1` on low-RAM VPS to cap memory & disk usage) |
+| `CONVERSION_FFMPEG_THREADS` | `2` | Thread limit for last-resort re-encode to keep RAM usage low |
+| `CONVERSION_TIMEOUT_SEC` | `600` | Timeout in seconds per FFmpeg conversion |
+| `CONVERSION_TEMP_DIR` | *(empty)* | Custom directory for temporary conversion files (defaults to OS temp dir) |
+| `CONVERSION_MIN_FREE_MB` | `512` | Minimum free disk space required before converting (protects VPS disk) |
+| `BOT_API_BASE_URL` | *(empty)* | Custom / Local Telegram Bot API server URL (e.g. `http://127.0.0.1:8081`) for 2 GB file support |
+| `BOT_API_LOCAL_MODE` | `false` | Enable zero-RAM local file paths when using a Local Telegram Bot API Server (up to 2 GB) |
+| `TELEGRAM_MEDIA_TIMEOUT_SEC` | `600` | Timeout in seconds for large video downloads and uploads |
 | `LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+
+---
+
+## 🎞️ Converting Large Videos (Up to 2 GB) on a Low-RAM VPS
+
+When a non-MP4 video arrives, the bot uses a **3-tier zero-compression strategy**:
+
+1. **Pure Lossless Remux (`-c:v copy -c:a copy`)** — Used for H.264 / H.265 / MPEG-4 / VP9 / AV1 videos with AAC/MP3 audio. Copies packets directly into a `+faststart` MP4 container with **zero re-encoding**, **~15–30 MB RAM**, and converts a **2 GB file in ~5–15 seconds** on SSD.
+2. **Lossless Video + Audio-Only AAC (`-c:v copy -c:a aac`)** — Used when the video stream is MP4-compatible but audio is Opus/Vorbis/AC3/DTS/PCM. Video is never re-encoded.
+3. **Ultrafast Low-RAM Fallback (`libx264 -preset ultrafast`)** — Used only as a last resort for legacy codecs (VP8, WMV3, FLV1) that cannot be muxed into MP4, unless `CONVERSION_ALLOW_REENCODE=false`.
+
+### Unlocking 2 GB Files (Local Telegram Bot API Server)
+
+Telegram's public cloud Bot API (`api.telegram.org`) limits bots to **20 MB downloads** and **50 MB uploads** (larger non-MP4 files automatically fall back to normal reposting so nothing is ever lost).
+
+To convert and upload non-MP4 videos **up to 2 GB** with zero Python RAM overhead:
+1. Run a [Local Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api) (e.g., uncomment the `telegram-bot-api` service in `docker-compose.yml` with your `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` from [my.telegram.org](https://my.telegram.org)).
+2. Set these in `.env` and restart the bot:
+   ```bash
+   BOT_API_BASE_URL=http://127.0.0.1:8081
+   BOT_API_LOCAL_MODE=true
+   ```
+3. In local mode, FFmpeg reads the downloaded file straight off disk (no extra copy) and Telegram uploads the converted `.mp4` via `file://` URI with **zero RAM buffering**.
 
 ---
 

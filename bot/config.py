@@ -73,6 +73,20 @@ class BotConfig:
     max_flood_wait_sec: float = 120.0
     permission_cache_ttl_sec: float = 300.0
     min_send_interval_sec: float = 0.0
+    convert_non_mp4_to_mp4: bool = True
+    convert_forwarded_only: bool = False
+    conversion_allow_reencode: bool = True
+    conversion_max_concurrent: int = 1
+    conversion_ffmpeg_threads: int = 2
+    conversion_timeout_sec: float = 600.0
+    conversion_temp_dir: str = ""
+    conversion_min_free_mb: int = 512
+    ffmpeg_path: str = "ffmpeg"
+    ffprobe_path: str = "ffprobe"
+    bot_api_base_url: str = ""
+    bot_api_file_url: str = ""
+    bot_api_local_mode: bool = False
+    telegram_media_timeout_sec: float = 600.0
     log_level: str = "INFO"
 
     @classmethod
@@ -110,6 +124,26 @@ class BotConfig:
         permission_cache_ttl_sec = _parse_float(os.getenv("PERMISSION_CACHE_TTL_SEC"), 300.0, minimum=0.0)
         min_send_interval_sec = _parse_float(os.getenv("MIN_SEND_INTERVAL_SEC"), 0.0, minimum=0.0)
 
+        # Non-MP4 to MP4 conversion settings (fast, lossless remuxing for low-RAM VPS)
+        convert_non_mp4_to_mp4 = _str_to_bool(os.getenv("CONVERT_NON_MP4_TO_MP4"), default=True)
+        convert_forwarded_only = _str_to_bool(os.getenv("CONVERT_FORWARDED_ONLY"), default=False)
+        conversion_allow_reencode = _str_to_bool(os.getenv("CONVERSION_ALLOW_REENCODE"), default=True)
+        conversion_max_concurrent = _parse_int(os.getenv("CONVERSION_MAX_CONCURRENT"), 1, minimum=1)
+        conversion_ffmpeg_threads = _parse_int(os.getenv("CONVERSION_FFMPEG_THREADS"), 2, minimum=1)
+        conversion_timeout_sec = _parse_float(os.getenv("CONVERSION_TIMEOUT_SEC"), 600.0, minimum=10.0)
+        conversion_temp_dir = os.getenv("CONVERSION_TEMP_DIR", "").strip()
+        conversion_min_free_mb = _parse_int(os.getenv("CONVERSION_MIN_FREE_MB"), 512, minimum=0)
+        ffmpeg_path = os.getenv("FFMPEG_PATH", "ffmpeg").strip() or "ffmpeg"
+        ffprobe_path = os.getenv("FFPROBE_PATH", "ffprobe").strip() or "ffprobe"
+
+        # Optional Local Telegram Bot API server settings (enables 2 GB zero-RAM transfers)
+        bot_api_base_url = os.getenv("BOT_API_BASE_URL", "").strip()
+        bot_api_file_url = os.getenv("BOT_API_FILE_URL", "").strip()
+        bot_api_local_mode = _str_to_bool(os.getenv("BOT_API_LOCAL_MODE"), default=False)
+        telegram_media_timeout_sec = _parse_float(
+            os.getenv("TELEGRAM_MEDIA_TIMEOUT_SEC"), 600.0, minimum=10.0
+        )
+
         log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 
         return cls(
@@ -130,6 +164,20 @@ class BotConfig:
             max_flood_wait_sec=max_flood_wait_sec,
             permission_cache_ttl_sec=permission_cache_ttl_sec,
             min_send_interval_sec=min_send_interval_sec,
+            convert_non_mp4_to_mp4=convert_non_mp4_to_mp4,
+            convert_forwarded_only=convert_forwarded_only,
+            conversion_allow_reencode=conversion_allow_reencode,
+            conversion_max_concurrent=conversion_max_concurrent,
+            conversion_ffmpeg_threads=conversion_ffmpeg_threads,
+            conversion_timeout_sec=conversion_timeout_sec,
+            conversion_temp_dir=conversion_temp_dir,
+            conversion_min_free_mb=conversion_min_free_mb,
+            ffmpeg_path=ffmpeg_path,
+            ffprobe_path=ffprobe_path,
+            bot_api_base_url=bot_api_base_url,
+            bot_api_file_url=bot_api_file_url,
+            bot_api_local_mode=bot_api_local_mode,
+            telegram_media_timeout_sec=telegram_media_timeout_sec,
             log_level=log_level,
         )
 
