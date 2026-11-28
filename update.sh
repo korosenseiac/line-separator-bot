@@ -64,6 +64,7 @@ fi
 if [ -d "$INSTALL_DIR/venv" ]; then
     "$INSTALL_DIR/venv/bin/pip" install --upgrade pip --quiet
     "$INSTALL_DIR/venv/bin/pip" install -r "$INSTALL_DIR/requirements.txt" --quiet
+    "$INSTALL_DIR/venv/bin/pip" install cryptg --quiet || true
     echo -e "${GREEN}Dependencies up to date.${NC}"
 else
     echo -e "${YELLOW}[WARN] Virtualenv not found. Skipping pip install.${NC}"

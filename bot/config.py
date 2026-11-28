@@ -36,6 +36,14 @@ def _parse_chat_ids(val: str) -> Set[int]:
     return result
 
 
+def _strip_quotes(val: Optional[str]) -> str:
+    """Strip whitespace and matching outer single or double quotes."""
+    cleaned = (val or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
 def _parse_int(val: Optional[str], default: int, minimum: int = 1) -> int:
     """Parse an integer env var, falling back to ``default`` and clamping to ``minimum``."""
     try:
@@ -94,7 +102,7 @@ class BotConfig:
 
     @classmethod
     def load_from_env(cls) -> "BotConfig":
-        token = os.getenv("BOT_TOKEN", "").strip()
+        token = _strip_quotes(os.getenv("BOT_TOKEN", ""))
         mode = os.getenv("BOT_MODE", "repost").strip().lower()
         if mode not in ("repost", "append"):
             mode = "repost"
@@ -148,10 +156,10 @@ class BotConfig:
         )
 
         # Optional built-in MTProto (Telethon) settings for 2 GB transfers without Docker
-        api_id_raw = os.getenv("TELEGRAM_API_ID", "").strip()
+        api_id_raw = _strip_quotes(os.getenv("TELEGRAM_API_ID", ""))
         telegram_api_id = int(api_id_raw) if api_id_raw.isdigit() and int(api_id_raw) > 0 else None
-        telegram_api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
-        mtproto_session_path = os.getenv("MTPROTO_SESSION_PATH", "bot_mtproto").strip() or "bot_mtproto"
+        telegram_api_hash = _strip_quotes(os.getenv("TELEGRAM_API_HASH", ""))
+        mtproto_session_path = _strip_quotes(os.getenv("MTPROTO_SESSION_PATH", "bot_mtproto")) or "bot_mtproto"
 
         log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
 

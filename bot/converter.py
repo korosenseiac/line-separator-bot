@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - allows importing without python-telegr
     BadRequest = Exception  # type: ignore[assignment,misc]
 
 from bot.config import config
-from bot.mtproto import download_message_media_mtproto, is_mtproto_available
+from bot.mtproto import download_message_media_mtproto, get_mtproto_status, is_mtproto_available
 
 logger = logging.getLogger(__name__)
 
@@ -607,6 +607,7 @@ async def download_telegram_media(
     *,
     chat_id: Optional[int] = None,
     message_id: Optional[int] = None,
+    chat_username: Optional[str] = None,
 ) -> Tuple[Path, bool]:
     """Fetch a Telegram media file for conversion.
 
@@ -630,12 +631,16 @@ async def download_telegram_media(
                 f"Downloading message {message_id} via built-in MTProto (2 GB mode) "
                 f"because {reason}"
             )
-            downloaded = await download_message_media_mtproto(chat_id, message_id, dest_path)
+            downloaded = await download_message_media_mtproto(
+                chat_id,
+                message_id,
+                dest_path,
+                chat_username=chat_username,
+            )
             return downloaded, True
+        _, mtproto_reason = get_mtproto_status()
         raise FileTooLargeForApiError(
-            f"{reason}. Set TELEGRAM_API_ID & TELEGRAM_API_HASH in .env (built-in MTProto) "
-            "or enable a Local Telegram Bot API Server (BOT_API_LOCAL_MODE=true) "
-            "to convert videos up to 2 GB."
+            f"{reason}. MTProto unavailable: {mtproto_reason}."
         )
 
     is_standard_cloud_api = (not config.bot_api_local_mode) and (not config.bot_api_base_url)
@@ -725,7 +730,9 @@ async def prepare_mp4_for_message(
 
     original_name = getattr(media, "file_name", None)
     file_size = getattr(media, "file_size", None)
-    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    chat_username = getattr(chat, "username", None)
     message_id = getattr(message, "message_id", None)
 
     input_path, should_delete_input = await download_telegram_media(
@@ -736,6 +743,7 @@ async def prepare_mp4_for_message(
         file_size=file_size,
         chat_id=chat_id,
         message_id=message_id,
+        chat_username=chat_username,
     )
 
     output_filename = build_mp4_filename(original_name)

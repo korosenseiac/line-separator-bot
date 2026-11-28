@@ -30,7 +30,7 @@ from bot.converter import (
     needs_mp4_conversion,
     prepare_mp4_for_message,
 )
-from bot.mtproto import is_mtproto_available, upload_video_mtproto
+from bot.mtproto import get_mtproto_status, is_mtproto_available, upload_video_mtproto
 from bot.styles import get_available_styles, get_separators
 
 logger = logging.getLogger(__name__)
@@ -527,6 +527,8 @@ async def _send_converted_video(
                 return await upload_video_mtproto(
                     chat_id,
                     result.output_path,
+                    filename=filename,
+                    chat_username=getattr(getattr(message, "chat", None), "username", None),
                     message_thread_id=message_thread_id,
                     caption=caption,
                     width=width,
@@ -541,11 +543,10 @@ async def _send_converted_video(
                 )
                 return None
 
+        _, mtproto_reason = get_mtproto_status()
         logger.warning(
             f"Converted MP4 for message {message.message_id} is {size_mb:.1f} MB, exceeding "
-            "Telegram's 50 MB standard Bot API upload limit. Set TELEGRAM_API_ID & TELEGRAM_API_HASH "
-            "in .env (built-in MTProto) or enable Local Bot API Server (BOT_API_LOCAL_MODE=true) "
-            "for uploads up to 2 GB."
+            f"Telegram's 50 MB standard Bot API upload limit. MTProto unavailable: {mtproto_reason}."
         )
         return None
 
@@ -1102,15 +1103,13 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     style = get_chat_style(chat.id)
     top, bottom = get_active_separators_for_chat(chat.id)
 
+    mtproto_ok, mtproto_reason = get_mtproto_status()
     if config.bot_api_local_mode:
         large_file_mode = "✅ Local Bot API (up to 2 GB)"
-    elif is_mtproto_available():
+    elif mtproto_ok:
         large_file_mode = "✅ Built-in MTProto / Telethon (up to 2 GB)"
     else:
-        large_file_mode = (
-            "⚠️ Standard API (20 MB limit — set TELEGRAM_API_ID & TELEGRAM_API_HASH "
-            "in .env for 2 GB)"
-        )
+        large_file_mode = f"⚠️ Standard API (20 MB limit — {html.escape(mtproto_reason)})"
 
     thread_id = get_message_thread_id(update.effective_message)
     status_lines = [
@@ -1203,13 +1202,19 @@ async def handle_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         log_out, _ = await log_proc.communicate()
         latest_commit = log_out.decode().strip() or "Latest version"
 
-        # 3. Update pip dependencies inside the active interpreter's venv
+        # 3. Update pip dependencies inside the active interpreter's venv (+ optional cryptg speedup)
         pip_proc = await asyncio.create_subprocess_shell(
             f'"{sys.executable}" -m pip install -r requirements.txt --quiet',
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         await pip_proc.communicate()
+        cryptg_proc = await asyncio.create_subprocess_shell(
+            f'"{sys.executable}" -m pip install cryptg --quiet || true',
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await cryptg_proc.communicate()
 
         # 4. Ensure ffmpeg is installed for MP4 conversion (non-fatal if no apt/sudo)
         if not is_ffmpeg_available():

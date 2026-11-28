@@ -66,6 +66,7 @@ fi
 
 "$INSTALL_DIR/venv/bin/pip" install --upgrade pip
 "$INSTALL_DIR/venv/bin/pip" install -r "$INSTALL_DIR/requirements.txt"
+"$INSTALL_DIR/venv/bin/pip" install cryptg --quiet || true
 
 echo -e "\n${BLUE}[4/6] Setting up configuration (.env)...${NC}"
 if [ ! -f "$INSTALL_DIR/.env" ]; then

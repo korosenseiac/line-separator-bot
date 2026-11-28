@@ -183,6 +183,24 @@ class TestStylesAndConfig(unittest.TestCase):
         self.assertEqual(conf.conversion_min_free_mb, 0)
         self.assertEqual(conf.telegram_media_timeout_sec, 600.0)
 
+    def test_quoted_telegram_api_credentials_parse_cleanly(self):
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(
+            os.environ,
+            {
+                "BOT_TOKEN": '"12345:abc"',
+                "TELEGRAM_API_ID": '"28701287"',
+                "TELEGRAM_API_HASH": "'f14b5eb1110b14b706b1bb5be0bfbea0'",
+            },
+        ):
+            conf = BotConfig.load_from_env()
+
+        self.assertEqual(conf.bot_token, "12345:abc")
+        self.assertEqual(conf.telegram_api_id, 28701287)
+        self.assertEqual(conf.telegram_api_hash, "f14b5eb1110b14b706b1bb5be0bfbea0")
+
 
 if __name__ == "__main__":
     unittest.main()

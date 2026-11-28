@@ -7,6 +7,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, fil
 
 from bot.config import config
 from bot.converter import is_ffmpeg_available
+from bot.mtproto import get_mtproto_status
 from bot.handlers import (
     handle_help,
     handle_incoming_message,
@@ -21,6 +22,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=getattr(logging, config.log_level, logging.INFO),
 )
+# Silence noisy httpx INFO logs so BOT_TOKEN in request URLs is never printed to logs
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("bot")
 
 
@@ -56,10 +59,12 @@ def main() -> None:
     logger.info(f"Bot Mode: {config.bot_mode}")
     logger.info(f"Default Style: {config.separator_style}")
     logger.info(f"Whitelisted Chats: {list(config.allowed_chat_ids) if config.allowed_chat_ids else 'All'}")
+    mtproto_ok, mtproto_reason = get_mtproto_status()
     logger.info(
         f"MP4 Auto-Convert: {config.convert_non_mp4_to_mp4} "
         f"(FFmpeg available: {is_ffmpeg_available()}, "
-        f"Local Bot API 2GB mode: {config.bot_api_local_mode})"
+        f"Local Bot API 2GB mode: {config.bot_api_local_mode}, "
+        f"Built-in MTProto 2GB mode: {mtproto_ok} [{mtproto_reason}])"
     )
 
     # Build Telegram Bot application

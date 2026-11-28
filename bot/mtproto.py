@@ -12,24 +12,53 @@ import asyncio
 import logging
 import weakref
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 from bot.config import config
 
 try:  # pragma: no cover - optional dependency
     from telethon import TelegramClient
-    from telethon.tl.types import DocumentAttributeVideo
+    from telethon.tl.functions.channels import GetChannelsRequest
+    from telethon.tl.types import (
+        DocumentAttributeFilename,
+        DocumentAttributeVideo,
+        InputChannel,
+        InputPeerChannel,
+    )
 
     TELETHON_AVAILABLE = True
 except ImportError:  # pragma: no cover
     TelegramClient = None  # type: ignore[assignment]
+    GetChannelsRequest = None  # type: ignore[assignment]
+    DocumentAttributeFilename = None  # type: ignore[assignment]
     DocumentAttributeVideo = None  # type: ignore[assignment]
+    InputChannel = None  # type: ignore[assignment]
+    InputPeerChannel = None  # type: ignore[assignment]
     TELETHON_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
 _loop_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any]" = weakref.WeakKeyDictionary()
 _loop_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def get_mtproto_status() -> Tuple[bool, str]:
+    """Return ``(available, reason)`` explaining exact MTProto readiness."""
+    if config.bot_api_local_mode:
+        return False, "disabled because BOT_API_LOCAL_MODE=true"
+    if not TELETHON_AVAILABLE:
+        return (
+            False,
+            "telethon is not installed in this Python environment "
+            "(run: /opt/line-separator-bot/venv/bin/pip install telethon cryptg)",
+        )
+    if not config.telegram_api_id:
+        return False, "TELEGRAM_API_ID is missing or invalid in .env"
+    if not config.telegram_api_hash:
+        return False, "TELEGRAM_API_HASH is missing in .env"
+    if not config.bot_token:
+        return False, "BOT_TOKEN is missing"
+    return True, "ready"
 
 
 def is_mtproto_configured() -> bool:
@@ -44,7 +73,7 @@ def is_mtproto_configured() -> bool:
 
 def is_mtproto_available() -> bool:
     """Return True if Telethon is installed and MTProto credentials are configured."""
-    return TELETHON_AVAILABLE and is_mtproto_configured()
+    return get_mtproto_status()[0]
 
 
 def _get_lock() -> asyncio.Lock:
@@ -58,11 +87,9 @@ def _get_lock() -> asyncio.Lock:
 
 async def get_mtproto_client() -> Any:
     """Return a connected Telethon bot-token client bound to the current event loop."""
-    if not is_mtproto_available():
-        raise RuntimeError(
-            "MTProto (Telethon) is not available. Install telethon and set "
-            "TELEGRAM_API_ID and TELEGRAM_API_HASH in .env."
-        )
+    available, reason = get_mtproto_status()
+    if not available:
+        raise RuntimeError(f"MTProto (Telethon) is not available: {reason}")
 
     loop = asyncio.get_running_loop()
     async with _get_lock():
@@ -81,14 +108,42 @@ async def get_mtproto_client() -> Any:
         return client
 
 
+async def _resolve_peer(
+    client: Any,
+    chat_id: int,
+    chat_username: Optional[str] = None,
+) -> Any:
+    """Resolve a chat/supergroup entity even on a fresh bot session cache."""
+    try:
+        return await client.get_input_entity(chat_id)
+    except ValueError:
+        if chat_username:
+            try:
+                return await client.get_input_entity(chat_username)
+            except Exception:
+                pass
+
+        chat_str = str(chat_id)
+        if chat_str.startswith("-100") and GetChannelsRequest is not None:
+            channel_id = int(chat_str[4:])
+            res = await client(GetChannelsRequest([InputChannel(channel_id, 0)]))
+            if getattr(res, "chats", None):
+                ch = res.chats[0]
+                return InputPeerChannel(ch.id, ch.access_hash)
+        raise
+
+
 async def download_message_media_mtproto(
     chat_id: int,
     message_id: int,
     dest_path: Path,
+    *,
+    chat_username: Optional[str] = None,
 ) -> Path:
     """Stream a Telegram message's media (up to 2 GB) straight to ``dest_path``."""
     client = await get_mtproto_client()
-    msg = await client.get_messages(chat_id, ids=message_id)
+    peer = await _resolve_peer(client, chat_id, chat_username=chat_username)
+    msg = await client.get_messages(peer, ids=message_id)
     if not msg or not getattr(msg, "media", None):
         raise RuntimeError(f"MTProto could not fetch media for message {message_id} in chat {chat_id}.")
 
@@ -106,6 +161,8 @@ async def upload_video_mtproto(
     chat_id: int,
     video_path: Path,
     *,
+    filename: Optional[str] = None,
+    chat_username: Optional[str] = None,
     message_thread_id: Optional[int] = None,
     caption: Optional[str] = None,
     width: Optional[int] = None,
@@ -116,6 +173,7 @@ async def upload_video_mtproto(
 ) -> int:
     """Stream a converted MP4 (up to 2 GB) straight from disk to Telegram (topic-aware)."""
     client = await get_mtproto_client()
+    peer = await _resolve_peer(client, chat_id, chat_username=chat_username)
     attributes = [
         DocumentAttributeVideo(
             duration=int(duration or 0),
@@ -124,6 +182,9 @@ async def upload_video_mtproto(
             supports_streaming=True,
         )
     ]
+    if filename and DocumentAttributeFilename is not None:
+        attributes.append(DocumentAttributeFilename(file_name=filename))
+
     kwargs = {
         "caption": caption or "",
         "supports_streaming": True,
@@ -136,10 +197,10 @@ async def upload_video_mtproto(
 
     if has_spoiler:
         try:
-            sent = await client.send_file(chat_id, str(video_path), spoiler=True, **kwargs)
+            sent = await client.send_file(peer, str(video_path), spoiler=True, **kwargs)
             return sent.id
         except TypeError:
             pass
 
-    sent = await client.send_file(chat_id, str(video_path), **kwargs)
+    sent = await client.send_file(peer, str(video_path), **kwargs)
     return sent.id

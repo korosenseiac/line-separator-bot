@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from bot.config import config
-from bot import converter
+from bot import converter, mtproto
 
 try:  # pragma: no cover - depends on the environment
     from telegram import ChatMember, InputMediaVideo
@@ -150,6 +150,35 @@ class TestConverterHelpers(unittest.TestCase):
             _resolve_bot_api_urls("http://host:8081", "http://files:8081/file"),
             ("http://host:8081/bot", "http://files:8081/file/bot"),
         )
+
+    def test_get_mtproto_status_reports_exact_reason(self):
+        with patch.object(config, "bot_api_local_mode", True):
+            ok, reason = mtproto.get_mtproto_status()
+            self.assertFalse(ok)
+            self.assertIn("BOT_API_LOCAL_MODE", reason)
+
+        with patch.object(config, "bot_api_local_mode", False), patch.object(
+            mtproto, "TELETHON_AVAILABLE", False
+        ):
+            ok, reason = mtproto.get_mtproto_status()
+            self.assertFalse(ok)
+            self.assertIn("telethon", reason.lower())
+
+        with patch.object(config, "bot_api_local_mode", False), patch.object(
+            mtproto, "TELETHON_AVAILABLE", True
+        ), patch.object(config, "telegram_api_id", None):
+            ok, reason = mtproto.get_mtproto_status()
+            self.assertFalse(ok)
+            self.assertIn("TELEGRAM_API_ID", reason)
+
+        with patch.object(config, "bot_api_local_mode", False), patch.object(
+            mtproto, "TELETHON_AVAILABLE", True
+        ), patch.object(config, "telegram_api_id", 12345), patch.object(
+            config, "telegram_api_hash", "abc"
+        ), patch.object(config, "bot_token", "123:tok"):
+            ok, reason = mtproto.get_mtproto_status()
+            self.assertTrue(ok)
+            self.assertEqual(reason, "ready")
 
 
 @unittest.skipUnless(FFMPEG_INSTALLED, "ffmpeg/ffprobe not installed")
@@ -683,7 +712,7 @@ if TELEGRAM_AVAILABLE:
 
             uploaded_calls = []
 
-            async def fake_mtproto_download(chat_id, message_id, dest_path):
+            async def fake_mtproto_download(chat_id, message_id, dest_path, **kwargs):
                 shutil.copyfile(avi_src, dest_path)
                 return dest_path
 

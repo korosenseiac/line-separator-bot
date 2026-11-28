@@ -38,6 +38,7 @@ jobs:
             # Update Python dependencies
             echo "==> Updating Python dependencies..."
             /opt/line-separator-bot/venv/bin/pip install -r requirements.txt
+            /opt/line-separator-bot/venv/bin/pip install cryptg --quiet || true
 
             # Restart systemd service
             echo "==> Restarting line-separator-bot service..."
